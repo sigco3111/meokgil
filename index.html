@@ -166,7 +166,7 @@ const BG={clouds:[],crane:null,seed:Math.floor(rng()*1e6),
   this.crane={x:-80,y:120+rng()*120,vx:14+rng()*8,flap:rng()*TAU}; },
  ridgeY(layer,x,camX){ // 멀수록 연하고 낮은 능선
   const p=[0.0009,0.0016,0.0028][layer], base=[250,330,430][layer], amp=[70,95,120][layer];
-  return base - fbm1((x+camX*[.12,.3,.6][layer])*p*100+this.seed*(layer+3),4)*amp; },
+  return base - fbm1((x+camX*[.12,.3,.6][layer])*p*55+this.seed*(layer+3),3)*amp; },
  draw(camX,wind,t){
   // 하늘: 옅은 먹 그라데이션
   const sky=ctx.createLinearGradient(0,0,0,H);
@@ -189,7 +189,7 @@ const BG={clouds:[],crane:null,seed:Math.floor(rng()*1e6),
   // 능선 3겹 (먼 것부터, darkWins 느낌으로 연하게)
   const tones=['rgba(96,100,96,0.16)','rgba(74,78,74,0.26)','rgba(52,55,52,0.42)'];
   for(let L=0;L<3;L++){ ctx.fillStyle=tones[L]; ctx.beginPath(); ctx.moveTo(0,H);
-    for(let x=0;x<=W;x+=6)ctx.lineTo(x,this.ridgeY(L,x,camX));
+    for(let x=0;x<=W;x+=9)ctx.lineTo(x,this.ridgeY(L,x,camX));
     ctx.lineTo(W,H);ctx.closePath();ctx.fill();
     // 안개 띠
     const my=this.ridgeY(L,0,camX)+40;
@@ -222,35 +222,31 @@ function widthProfile(u,len){
   return Math.max(.6,p*w);
 }
 function drawStroke(x,y,ang,len,tone,seed,dryK){
-  const seg=Math.max(8,Math.floor(len/9));
+  const seg=Math.max(10,Math.floor(len/7));
   ctx.save();ctx.translate(x,y);ctx.rotate(ang);
   const dryStart=1-clamp(dryK,0,1)*.55;     // 이 지점부터 갈필
   const passes = dryK>.12?3:1;
   for(let pass=0;pass<passes;pass++){
-    const off=pass===0?0:(pass===1?-1:1)*(1.8+dryK*3);
-    ctx.beginPath();
-    let px=off,py=0;
+    const off=pass===0?0:(pass===1?-1:1)*(1.9+dryK*3.2);
+    // 연속 스트립: 왼쪽 가장자리 전진, 오른쪽 가장자리 후진으로 한 path
+    const L=[],R=[],A=[];
     for(let i=0;i<=seg;i++){
-      const u=i/seg, yy=-u*len;
-      const jit=(nz1(u*len*.11+seed*3.7+pass*9)-.5)*2*(.8+dryK*2.2);
-      ctx.moveTo(off+jit-widthProfile(u,len)/2,yy);
-      ctx.lineTo(off+jit+widthProfile(u,len)/2,yy);
+      const u=i/seg;
+      const jit=(nz1(u*len*.045+seed*3.7+pass*9)-.5)*2*(.5+dryK*1.1);
+      const w=widthProfile(u,len)/2*(pass===0?1:.55);
+      L.push([off+jit-w,-u*len]); R.push([off+jit+w,-u*len]);
+      const fade=u>dryStart?lerp(1,.22,(u-dryStart)/((1-dryStart)||1)):1;
+      A.push(tone*(pass===0?1:.5*dryK+.15)*fade);
     }
-    let a=tone*(pass===0?1:.5*dryK+.15);
-    // 갈필 구간은 더 옅게
-    ctx.lineWidth=1;ctx.lineCap='round';
-    for(let i=1;i<=seg;i++){
-      const u0=(i-1)/seg,u1=i/seg;
-      const fade = u0>dryStart ? lerp(1,.25,(u0-dryStart)/(1-dryStart||1)) : 1;
-      const jit0=(nz1(u0*len*.11+seed*3.7+pass*9)-.5)*2*(.8+dryK*2.2);
-      const jit1=(nz1(u1*len*.11+seed*3.7+pass*9)-.5)*2*(.8+dryK*2.2);
-      ctx.strokeStyle=`rgba(28,26,22,${(a*fade).toFixed(3)})`;
-      ctx.lineWidth=widthProfile((u0+u1)/2,len);
-      ctx.beginPath();
-      ctx.moveTo(off+jit0,-u0*len);
-      ctx.lineTo(off+jit1,-u1*len);
-      ctx.stroke();
-    }
+    ctx.beginPath();
+    ctx.moveTo(L[0][0],L[0][1]);
+    for(let i=0;i<=seg;i++)ctx.lineTo(L[i][0],L[i][1]);
+    for(let i=seg;i>=0;i--)ctx.lineTo(R[i][0],R[i][1]);
+    ctx.closePath();
+    const gr=ctx.createLinearGradient(0,0,0,-len);
+    gr.addColorStop(0,`rgba(28,26,22,${A[0].toFixed(3)})`);
+    gr.addColorStop(1,`rgba(28,26,22,${A[seg].toFixed(3)})`);
+    ctx.fillStyle=gr;ctx.fill();
   }
   // 끝의 먹 고임(블롯)
   if(len>30){ const bl=ctx.createRadialGradient(0,-len,0,0,-len,7+dryK*6);
