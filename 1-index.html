@@ -1,0 +1,993 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>먹길 墨路 — 붓으로 잇는 길</title>
+<meta name="description" content="한 손 원탭·홀드로 붓 획을 뻗어 수묵 산수의 봉우리를 잇는 원탭 다리 게임. bridge-jump 오마주.">
+<meta property="og:title" content="먹길 墨路">
+<meta property="og:description" content="홀드로 먹을 머금고, 놓아 다리를 잇는다. 수묵화 원탭 다리 게임.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23f4efe3'/%3E%3Cpath d='M32 8 Q36 30 33 50' stroke='%23211f1c' stroke-width='5' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='33' cy='52' r='4' fill='%23211f1c'/%3E%3C/svg%3E">
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#17150f;overflow:hidden;-webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;touch-action:none;font-family:'Noto Serif KR','Nanum Myeongjo',serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#f4efe3;box-shadow:0 0 60px rgba(0,0,0,.55);border-radius:2px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   먹길 墨路 (meokgil) — 수묵화 원탭 다리 잇기
+   bridge-jump(akariyachan/grok-gemini-games) 오마주.
+   붓 획 시뮬레이션 기법 아이디어: onetwothr1/ink-orchid-painting
+   (기법만 참고, 코드는 전량 새로 작성)
+   ============================================================ */
+
+/* ---------- 기본 유틸 ---------- */
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const sm=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t);};
+const gs=(x,m,s)=>Math.exp(-(((x-m)/s)**2));
+const TAU=Math.PI*2;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+let rng=mulberry32(20261210);
+/* 값 노이즈(1D/2D): 획 가장자리 지터·산 능선·종이 결에 사용 */
+function _h(n){const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s);}
+function nz1(x){const i=Math.floor(x),f=x-i,u=f*f*(3-2*f);return lerp(_h(i),_h(i+1),u);}
+function fbm1(x,o){let v=0,a=.5,f=1;for(let i=0;i<(o||3);i++){v+=a*nz1(x*f);a*=.5;f*=2.03;}return v;}
+
+/* ---------- 화면 ---------- */
+const W=420,H=750;                 // 논리 해상도(세로 모바일 기준)
+const cv=document.getElementById('cv');
+const ctx=cv.getContext('2d');
+let DPR=1;
+function fit(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  const ww=window.innerWidth,wh=window.innerHeight;
+  const s=Math.min(ww/W,wh/H);
+  cv.width=W*DPR*s; cv.height=H*DPR*s;
+  cv.style.width=(W*s)+'px'; cv.style.height=(H*s)+'px';
+  ctx.setTransform(DPR*s,0,0,DPR*s,0,0);
+}
+window.addEventListener('resize',fit); fit();
+
+/* ---------- 게임 상수 ---------- */
+const GROUND_Y=H-170;              // 봉우리 꼭대기 기준선
+const GROW_SPEED=430;              // 홀드 시 획 성장 px/s
+const FALL_TIME=0.20;              // 획이 넘어가는 시간
+const WALK_BASE=300;               // 걷기 기본 px/s (콤보로 가속)
+const PERFECT_TOL=6;               // 완벽 판정 반경
+const NEAR_TOL=9;                  // 아슬아슬(가장자리) 판정 폭
+const INK_FULL=340;                // 이 길이까지 먹이 진함
+const INK_MAX=560;                 // 최대 획 길이
+const RUSH_COMBO=5;                // 일필휘지 발동 콤보
+const RUSH_TIME=9;                 // 러시 지속(초)
+const TIME_LIMIT=60;               // 타임어택 제한 시간(초)
+const TIME_PENALTY=3;              // 타임어택: 낙하 시 감점(초)
+const TIME_BONUS=.6;               // 타임어택: 화룡점정 시 보너스(초)
+const SEASON_LEN=12;               // 기본 모드: 계절이 바뀌는 점수 간격
+const SEASON_LEN_TIME=10;          // 타임어택: 계절이 바뀌는 다리 수 간격
+
+/* ---------- 오디오: 미구현 (소리 없음) ----------
+   사운드는 넣지 않기로 함. 호출부 호환용 빈 객체만 둔다. */
+const AU={ctx:null,on:false,layer:1,init(){},resume(){},unlock(){},toggle(){return false;},level(){return 0;},
+ holdStart(){},holdTick(){},holdStop(){},whoosh(){},stamp(){},pluck(){},heart(){},fallSnd(){},bgmTick(){},windAmb(){},chime(){},tick(){},gong(){}};
+
+/* ---------- 한지 질감(프리렌더) ---------- */
+const paper=(()=>{ const c=document.createElement('canvas');c.width=W;c.height=H;
+  const g=c.getContext('2d');
+  g.fillStyle='#f2ecdd';g.fillRect(0,0,W,H);
+  for(let i=0;i<2600;i++){ const x=rng()*W,y=rng()*H,l=2+rng()*9,a=.02+rng()*.035;
+    g.strokeStyle=rng()<.5?`rgba(120,105,80,${a})`:`rgba(255,252,240,${a})`;
+    g.lineWidth=.6;g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.cos(rng()*TAU)*l,y+Math.sin(rng()*TAU)*l);g.stroke(); }
+  for(let i=0;i<40;i++){ const x=rng()*W,y=rng()*H,r=20+rng()*80;
+    const gr=g.createRadialGradient(x,y,0,x,y,r);
+    gr.addColorStop(0,`rgba(190,175,140,${.03+rng()*.03})`);gr.addColorStop(1,'rgba(190,175,140,0)');
+    g.fillStyle=gr;g.fillRect(x-r,y-r,r*2,r*2); }
+  return c; })();
+
+/* ---------- 계절 (점수가 오를수록 春→夏→秋→冬) ----------
+   w[i]: 계절 가중치(전환 시 1.7초에 걸쳐 크로스페이드). 하늘색·능선색·안개·해·가지·입자를 가중 혼합 */
+const SEASONS=[
+ {n:'春',t:'벚꽃',col:'160,70,88', sky:[[236,226,222],[246,232,228],[243,229,222]],ridge:[[112,100,106],[86,80,84],[58,54,56]],fog:1,  sun:[201,128,138],sunA:.20,sunR:34},
+ {n:'夏',t:'안개',col:'70,100,86', sky:[[214,228,220],[228,238,228],[224,234,216]],ridge:[[92,108,102],[68,86,80],[46,62,58]],  fog:2.4,sun:[130,150,134],sunA:.14,sunR:30},
+ {n:'秋',t:'단풍',col:'170,70,30', sky:[[238,222,196],[244,226,196],[240,216,182]],ridge:[[124,98,82],[104,72,56],[68,46,38]],  fog:1,  sun:[200,110,50], sunA:.28,sunR:44},
+ {n:'冬',t:'설경',col:'70,86,110', sky:[[216,224,232],[232,236,242],[230,232,236]],ridge:[[104,112,122],[78,86,96],[52,58,66]],  fog:1.2,sun:[150,162,174],sunA:.10,sunR:30}
+];
+const SEA={w:[1,0,0,0],cur:0,bannerT:0,parts:[],N:[36,0,26,70],
+ len(){ return G.mode==='time'?SEASON_LEN_TIME:SEASON_LEN; },
+ target(){ return Math.floor(G.score/this.len())%4; },
+ reset(){ this.cur=0; this.w=[1,0,0,0]; this.parts.length=0; this.bannerT=0;
+  for(let i=0;i<this.N[0];i++)this.parts.push(this.spawn(0,true)); },
+ spawn(k,any){ const r=Math.random;
+  const p={k,x:r()*(W+60)-30,y:any?r()*H:-12,ph:r()*TAU,f:1+r()*1.6,rot:r()*TAU,vr:(r()-.5)*3,s:.7+r()*.8,a:.6+r()*.35};
+  if(k===0){p.vx=10+r()*14;p.vy=26+r()*24;p.sw=14+r()*10;}
+  else if(k===2){p.vx=8+r()*12;p.vy=36+r()*30;p.sw=22+r()*14;p.vr*=1.6;}
+  else {p.vx=-4+r()*10;p.vy=28+r()*34;p.sw=8+r()*8;p.s=.5+r()*.9;}
+  return p; },
+ update(dt){
+  const tg=this.target();
+  if(tg!==this.cur){ this.cur=tg; this.bannerT=2.6; AU.chime(); }
+  for(let i=0;i<4;i++){ const goal=i===this.cur?1:0; this.w[i]+=clamp(goal-this.w[i],-dt*.6,dt*.6); }
+  if(this.bannerT>0)this.bannerT-=dt;
+  const cnt=[0,0,0,0]; for(const p of this.parts)cnt[p.k]++;
+  for(const k of [0,2,3]){ const want=Math.round(this.N[k]*this.w[k]); for(let n=cnt[k];n<want;n++)this.parts.push(this.spawn(k,false)); }
+  for(let i=this.parts.length-1;i>=0;i--){ const p=this.parts[i];
+   p.ph+=p.f*dt; p.rot+=p.vr*dt;
+   p.x+=(p.vx+G.wind*14)*dt+Math.cos(p.ph)*p.sw*dt; p.y+=p.vy*dt;
+   if(p.x>W+40)p.x=-30; else if(p.x<-40)p.x=W+30;
+   if(p.y>H+14)this.parts.splice(i,1); }
+ },
+ mix(){ const m={sky:[[0,0,0],[0,0,0],[0,0,0]],ridge:[[0,0,0],[0,0,0],[0,0,0]],fog:0,sun:[0,0,0],sunA:0,sunR:0};
+  let sum=0; for(const v of this.w)sum+=v; sum=sum||1;
+  for(let i=0;i<4;i++){ const k=this.w[i]/sum,S=SEASONS[i]; if(k<=0)continue;
+   for(let a=0;a<3;a++)for(let c=0;c<3;c++){ m.sky[a][c]+=S.sky[a][c]*k; m.ridge[a][c]+=S.ridge[a][c]*k; }
+   for(let c=0;c<3;c++)m.sun[c]+=S.sun[c]*k;
+   m.fog+=S.fog*k; m.sunA+=S.sunA*k; m.sunR+=S.sunR*k; }
+  return m; },
+ rgb(c,a){ return `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`; },
+ // 앞쪽에 흩날리는 입자: 꽃잎·단풍잎·눈
+ drawFront(){
+  for(const p of this.parts){ const al=clamp(this.w[p.k]*1.3,0,1)*p.a, s=p.s;
+   ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.rot);
+   if(p.k===0){ ctx.fillStyle=`rgba(238,160,178,${al})`;ctx.beginPath();ctx.ellipse(0,0,4.2*s,2.5*s,0,0,TAU);ctx.fill();
+    ctx.strokeStyle=`rgba(190,90,112,${al*.6})`;ctx.lineWidth=.7;ctx.beginPath();ctx.moveTo(-3*s,0);ctx.lineTo(2*s,0);ctx.stroke(); }
+   else if(p.k===2){ ctx.fillStyle=p.s>1.05?`rgba(186,58,32,${al})`:`rgba(216,126,42,${al})`;
+    ctx.beginPath();ctx.moveTo(0,-6*s);ctx.lineTo(2*s,-2*s);ctx.lineTo(6*s,-3*s);ctx.lineTo(3*s,1*s);ctx.lineTo(4*s,5*s);ctx.lineTo(0,3*s);
+    ctx.lineTo(-4*s,5*s);ctx.lineTo(-3*s,1*s);ctx.lineTo(-6*s,-3*s);ctx.lineTo(-2*s,-2*s);ctx.closePath();ctx.fill(); }
+   else { ctx.fillStyle=`rgba(255,255,255,${al})`;ctx.strokeStyle=`rgba(120,132,146,${al*.45})`;ctx.lineWidth=.8;
+    ctx.beginPath();ctx.arc(0,0,2.1*s,0,TAU);ctx.fill();ctx.stroke(); }
+   ctx.restore(); }
+ },
+ // 좌측 가지: 봄엔 벚꽃, 여름엔 늘어진 버들잎, 가을엔 단풍잎, 겨울엔 눈 쌓인 마른 가지
+ drawBranch(t){
+  const sw=Math.sin(t*.7)*2.5, w=this.w;
+  const main=[[-12,0],[40,-8],[74+sw,16],[140+sw,8]];
+  const tw=[[52,2,70,-24,92+sw,-30],[88,12,108,-8,128+sw,-18],[112,10,132,22,150+sw,34],[28,-5,36,-24,50+sw,-40]];
+  ctx.save();ctx.translate(0,158);ctx.strokeStyle='rgba(40,36,32,.62)';ctx.lineCap='round';
+  ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(main[0][0],main[0][1]);ctx.bezierCurveTo(main[1][0],main[1][1],main[2][0],main[2][1],main[3][0],main[3][1]);ctx.stroke();
+  ctx.lineWidth=2.3;for(const q of tw){ctx.beginPath();ctx.moveTo(q[0],q[1]);ctx.quadraticCurveTo(q[2],q[3],q[4],q[5]);ctx.stroke();}
+  const pts=[[main[3][0],main[3][1]]];for(const q of tw)pts.push([q[4],q[5]],[(q[0]+q[4])/2+ (q[2]-q[0])*.3,(q[1]+q[5])/2+(q[3]-q[1])*.3]);
+  pts.forEach((a,i)=>{ const ax=a[0],ay=a[1];
+   if(w[0]>.02){ ctx.fillStyle=`rgba(238,164,182,${.85*w[0]})`;
+    for(let j=0;j<5;j++){ const ox=(nz1(i*5+j)-.5)*20,oy=(nz1(i*7+j+3)-.5)*18,r=2.2+nz1(i+j*2)*1.8;
+     ctx.beginPath();ctx.arc(ax+ox,ay+oy,r,0,TAU);ctx.fill(); }
+    ctx.fillStyle=`rgba(150,50,70,${.7*w[0]})`;ctx.beginPath();ctx.arc(ax,ay,1.1,0,TAU);ctx.fill(); }
+   if(w[1]>.02){ ctx.strokeStyle=`rgba(88,118,94,${.6*w[1]})`;ctx.lineWidth=1.3;
+    for(let j=0;j<4;j++){ const ox=(j-1.5)*5,len=26+nz1(i+j)*22,swy=Math.sin(t*1.1+i+j)*3;
+     ctx.beginPath();ctx.moveTo(ax+ox,ay);ctx.quadraticCurveTo(ax+ox+swy,ay+len*.5,ax+ox+swy*1.6,ay+len);ctx.stroke(); } }
+   if(w[2]>.02){ for(let j=0;j<4;j++){ const ox=(nz1(i*3+j)-.5)*22,oy=(nz1(i*9+j)-.5)*18,sz=2.6+nz1(i+j)*2;
+     ctx.fillStyle=(i+j)%2?`rgba(184,58,32,${.88*w[2]})`:`rgba(214,128,44,${.88*w[2]})`;
+     ctx.save();ctx.translate(ax+ox,ay+oy);ctx.rotate(nz1(i*2+j)*TAU);
+     ctx.beginPath();ctx.moveTo(0,-sz*2);ctx.lineTo(sz*.7,-sz*.6);ctx.lineTo(sz*2,-sz);ctx.lineTo(sz,sz*.3);ctx.lineTo(sz*1.3,sz*1.6);ctx.lineTo(0,sz);ctx.lineTo(-sz*1.3,sz*1.6);ctx.lineTo(-sz,sz*.3);ctx.lineTo(-sz*2,-sz);ctx.lineTo(-sz*.7,-sz*.6);ctx.closePath();ctx.fill();ctx.restore(); } }
+  });
+  if(w[3]>.02){ ctx.strokeStyle=`rgba(252,253,255,${.95*w[3]})`;ctx.lineWidth=3;
+   ctx.beginPath();ctx.moveTo(main[0][0],main[0][1]-3);ctx.bezierCurveTo(main[1][0],main[1][1]-3,main[2][0],main[2][1]-3,main[3][0],main[3][1]-3);ctx.stroke();
+   ctx.lineWidth=2;for(const q of tw){ctx.beginPath();ctx.moveTo(q[0],q[1]-2);ctx.quadraticCurveTo(q[2],q[3]-2,q[4],q[5]-2);ctx.stroke();}
+   ctx.fillStyle=`rgba(252,253,255,${.95*w[3]})`;for(const a of pts){ctx.beginPath();ctx.arc(a[0],a[1]-3,2.6,0,TAU);ctx.fill();} }
+  ctx.restore(); },
+ drawBanner(){
+  if(this.bannerT<=0)return; const S=SEASONS[this.cur];
+  const a=clamp(Math.min(this.bannerT*1.4,(2.6-this.bannerT)*2),0,1);
+  ctx.save();ctx.textAlign='center';ctx.globalAlpha=a*.9;
+  ctx.fillStyle=`rgba(${S.col},.55)`;ctx.font=`700 92px 'Noto Serif KR',serif`;ctx.fillText(S.n,W/2,H*.43);
+  ctx.fillStyle=`rgba(${S.col},.85)`;ctx.font='700 22px serif';ctx.fillText(S.t,W/2,H*.43+34);
+  ctx.restore(); }
+};
+
+/* ---------- 배경: 수묵 산수(능선 3겹) + 안개 + 구름(바람 지표) + 학 ---------- */
+const BG={clouds:[],crane:null,seed:Math.floor(rng()*1e6),
+ init(){ this.clouds=[]; for(let i=0;i<6;i++)this.clouds.push({x:rng()*W*2,y:40+rng()*220,s:.5+rng()*.9,a:.10+rng()*.12});
+  this.crane={x:-80,y:120+rng()*120,vx:14+rng()*8,flap:rng()*TAU}; },
+ ridgeY(layer,x,camX){ // 멀수록 연하고 낮은 능선
+  const p=[0.0009,0.0016,0.0028][layer], base=[250,330,430][layer], amp=[70,95,120][layer];
+  return base - fbm1((x+camX*[.12,.3,.6][layer])*p*14+this.seed*(layer+3),3)*amp; },
+ draw(camX,wind,t){
+  // 하늘: 옅은 먹 그라데이션
+  const M=SEA.mix();
+  ctx.drawImage(paper,0,0);
+  // 계절 하늘색: 한지 질감을 살리도록 multiply로 덮음
+  ctx.save();ctx.globalCompositeOperation='multiply';
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,SEA.rgb(M.sky[0],1));sky.addColorStop(.55,SEA.rgb(M.sky[1],1));sky.addColorStop(1,SEA.rgb(M.sky[2],1));
+  ctx.fillStyle=sky;ctx.fillRect(0,0,W,H);ctx.restore();
+  // 해/달 흐린 원
+  ctx.save();ctx.globalAlpha=M.sunA;ctx.fillStyle=G.rush>0?'#c8743c':SEA.rgb(M.sun,1);
+  ctx.beginPath();ctx.arc(W*.76,110,M.sunR,0,TAU);ctx.fill();ctx.restore();
+  // 구름 = 바람 방향·세기의 시각 지표
+  for(const cl of this.clouds){
+    cl.x+=(wind*14+(2+cl.s*3))*cl.s*.016;
+    if(cl.x>W+160)cl.x=-160; if(cl.x<-160)cl.x=W+160;
+    this.cloud(cl.x,cl.y,cl.s,cl.a);
+  }
+  // 학 한 마리
+  const cr=this.crane; cr.x+=cr.vx*.016*(1+wind*.3); cr.flap+=.016*7;
+  if(cr.x>W+60){cr.x=-80;cr.y=90+rng()*140;}
+  this.drawCrane(cr.x,cr.y+Math.sin(cr.flap*.5)*4,Math.sin(cr.flap)*6);
+  // 능선 3겹 (먼 것부터, darkWins 느낌으로 연하게)
+  const alphas=[.16,.26,.42];
+  for(let L=0;L<3;L++){ ctx.fillStyle=SEA.rgb(M.ridge[L],alphas[L]); ctx.beginPath(); ctx.moveTo(0,H);
+    for(let x=0;x<=W;x+=6)ctx.lineTo(x,this.ridgeY(L,x,camX));
+    ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+    // 겨울: 능선 위에 눈
+    const sw=SEA.w[3];
+    if(sw>.02){ ctx.fillStyle=`rgba(250,252,255,${sw*(.36+L*.14)})`; ctx.beginPath();
+      for(let x=0;x<=W;x+=6){const y=this.ridgeY(L,x,camX); if(x===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}
+      for(let x=W;x>=0;x-=6)ctx.lineTo(x,this.ridgeY(L,x,camX)+9+L*5+nz1(x*.05+L*7)*8);
+      ctx.closePath();ctx.fill(); }
+    // 안개 띠 (여름엔 짙게)
+    const my=this.ridgeY(L,0,camX)+40;
+    const fa=clamp((.30-L*.06)*M.fog,0,.85);
+    const fog=ctx.createLinearGradient(0,my-30,0,my+70);
+    fog.addColorStop(0,'rgba(242,236,221,0)');fog.addColorStop(.5,`rgba(242,236,221,${fa})`);fog.addColorStop(1,'rgba(242,236,221,0)');
+    ctx.fillStyle=fog;ctx.fillRect(0,my-30,W,100);
+  }
+  // 여름 안개: 천천히 흐르는 큰 안개 덩어리
+  if(SEA.w[1]>.02){ for(let i=0;i<5;i++){
+    const fx=((t*(6+i*2.5)+i*140)%(W+520))-260, fy=250+i*62+Math.sin(t*.25+i)*14;
+    ctx.save();ctx.translate(fx,fy);ctx.scale(1,.16);
+    const fg=ctx.createRadialGradient(0,0,0,0,0,230);
+    fg.addColorStop(0,`rgba(238,243,236,${.62*SEA.w[1]})`);fg.addColorStop(1,'rgba(238,243,236,0)');
+    ctx.fillStyle=fg;ctx.beginPath();ctx.arc(0,0,230,0,TAU);ctx.fill();ctx.restore(); } }
+  SEA.drawBranch(t);
+ },
+ cloud(x,y,s,a){ ctx.save();ctx.globalAlpha=a;ctx.fillStyle='#fbf8ef';
+  for(let i=0;i<5;i++){const ox=(i-2)*26*s,oy=nz1(i*7.3+x*.01)*8*s;
+   ctx.beginPath();ctx.ellipse(x+ox,y+oy,(24+10*nz1(i*3.1))*s,(10+6*nz1(i*5.7))*s,0,0,TAU);ctx.fill();}
+  ctx.restore(); },
+ drawCrane(x,y,wing){ ctx.save();ctx.translate(x,y);ctx.strokeStyle='rgba(50,50,48,0.7)';ctx.lineWidth=1.6;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(-8,0);ctx.quadraticCurveTo(-2,-2-wing,4,-1);ctx.quadraticCurveTo(10,-4-wing*.6,16,-2);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(4,-1);ctx.quadraticCurveTo(9,1,13,3);ctx.stroke(); ctx.restore(); }
+};
+
+/* ---------- 붓 획 렌더러 ----------
+   세로 획 1개를 '입불 가늘게 → 배부른 중간 → 끝 날림' 압력 봉투와
+   먹 소진(길수록 옅어짐)·갈필(끝 갈라짐)·가장자리 지터로 그린다.
+   x,y: 붓 뿌리(봉우리 끝), ang: 회전각(0=위로 곧은 획), len: 길이  */
+function strokeTone(len){ return clamp(1.05 - len/INK_MAX*1.05, .18, 1); }
+function widthProfile(u,len){
+  // u: 0(뿌리)→1(끝). 기필 들어감 → 배 → 끝 날림
+  const w=7.5;
+  let p=.55+.45*sm(0,.06,u);          // 뿌리는 약간 가늘게 시작(입불)
+  p*=1+.5*gs(u,.35,.22);              // 배(螳螂肚)
+  p*=1-sm(.72,1,u)*.85;               // 끝 날림
+  p*=1+.10*(nz1(u*len*.05+len)-.5)*2; // 손 떨림 지터
+  return Math.max(.6,p*w);
+}
+function drawStroke(x,y,ang,len,tone,seed,dryK){
+  const seg=Math.max(10,Math.floor(len/7));
+  ctx.save();ctx.translate(x,y);ctx.rotate(ang);
+  const dryStart=1-clamp(dryK,0,1)*.55;     // 이 지점부터 갈필
+  const passes = dryK>.12?3:1;
+  for(let pass=0;pass<passes;pass++){
+    const off=pass===0?0:(pass===1?-1:1)*(1.9+dryK*3.2);
+    // 연속 스트립: 왼쪽 가장자리 전진, 오른쪽 가장자리 후진으로 한 path
+    const L=[],R=[],A=[];
+    for(let i=0;i<=seg;i++){
+      const u=i/seg;
+      const jit=(nz1(u*len*.045+seed*3.7+pass*9)-.5)*2*(.5+dryK*1.1);
+      const w=widthProfile(u,len)/2*(pass===0?1:.55);
+      L.push([off+jit-w,-u*len]); R.push([off+jit+w,-u*len]);
+      const fade=u>dryStart?lerp(1,.22,(u-dryStart)/((1-dryStart)||1)):1;
+      A.push(tone*(pass===0?1:.5*dryK+.15)*fade);
+    }
+    ctx.beginPath();
+    ctx.moveTo(L[0][0],L[0][1]);
+    for(let i=0;i<=seg;i++)ctx.lineTo(L[i][0],L[i][1]);
+    for(let i=seg;i>=0;i--)ctx.lineTo(R[i][0],R[i][1]);
+    ctx.closePath();
+    const gr=ctx.createLinearGradient(0,0,0,-len);
+    gr.addColorStop(0,`rgba(28,26,22,${A[0].toFixed(3)})`);
+    gr.addColorStop(1,`rgba(28,26,22,${A[seg].toFixed(3)})`);
+    ctx.fillStyle=gr;ctx.fill();
+  }
+  // 끝의 먹 고임(블롯)
+  if(len>30){ const bl=ctx.createRadialGradient(0,-len,0,0,-len,7+dryK*6);
+    bl.addColorStop(0,`rgba(28,26,22,${tone*.8})`);bl.addColorStop(1,'rgba(28,26,22,0)');
+    ctx.fillStyle=bl;ctx.beginPath();ctx.arc(0,-len,7+dryK*6,0,TAU);ctx.fill(); }
+  ctx.restore();
+}
+
+/* ---------- 봉우리(발판) ---------- */
+let peakSeed=1;
+function makePeak(x,w,type){
+  return {x,w,type:type||'normal',seed:(peakSeed=(peakSeed*16807)%2147483647),
+    moveAmp:type==='cloud'?10+rng()*14:0, movePh:rng()*TAU, tone:.75+rng()*.25};
+}
+function peakTop(p,t){ return GROUND_Y + (p.moveAmp?Math.sin(t*.9+p.movePh)*p.moveAmp:0); }
+function drawPeak(p,camX,t){
+  const x=p.x-camX, top=peakTop(p,t), s=p.seed;
+  const bodyH=H-top+40;
+  ctx.save();
+  // 바위 몸통: 노이즈 지터 다각형, 수묵 농담
+  const tone = p.type==='gold' ? .55 : .8;
+  ctx.beginPath();
+  const n=Math.max(4,Math.floor(p.w/10));
+  ctx.moveTo(x-6,top+4);
+  for(let i=0;i<=n;i++){ const u=i/n, px=x+u*p.w;
+    ctx.lineTo(px, top + (nz1(s*.13+i*2.7)-.5)*5); }
+  for(let i=n;i>=0;i--){ const u=i/n, px=x+u*p.w;
+    ctx.lineTo(px, top+bodyH + (nz1(s*.29+i*3.1)-.5)*30*(1-u*.3)); }
+  ctx.closePath();
+  const gr=ctx.createLinearGradient(0,top,0,top+bodyH);
+  if(p.type==='gold'){ gr.addColorStop(0,'rgba(140,105,50,0.85)');gr.addColorStop(.3,'rgba(90,75,45,0.8)');gr.addColorStop(1,'rgba(50,48,40,0.55)'); }
+  else { gr.addColorStop(0,`rgba(58,58,54,${.92*p.tone})`);gr.addColorStop(.25,`rgba(72,72,66,${.8*p.tone})`);gr.addColorStop(1,'rgba(90,90,84,0.28)'); }
+  ctx.fillStyle=gr;ctx.fill();
+  // 겨울: 봉우리에 쌓인 눈
+  const swp=SEA.w[3];
+  if(swp>.02){ ctx.fillStyle=`rgba(250,252,255,${.92*swp})`;ctx.beginPath();ctx.moveTo(x-6,top+4);
+    for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(x+u*p.w,top+(nz1(s*.13+i*2.7)-.5)*5);}
+    for(let i=n;i>=0;i--){const u=i/n;ctx.lineTo(x+u*p.w,top+6+nz1(s*.4+i*1.9)*7);}
+    ctx.closePath();ctx.fill(); }
+  // 꼭대기 잇기 지점 강조(묵선)
+  ctx.strokeStyle='rgba(25,24,20,0.85)';ctx.lineWidth=2;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(x-4,top+1);
+  for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(x+u*p.w, top+(nz1(s*.13+i*2.7)-.5)*5-1);}
+  ctx.stroke();
+  // 금봉 장식
+  if(p.type==='gold'){ ctx.save();ctx.globalAlpha=.5+.3*Math.sin(t*3);ctx.fillStyle='#d9a441';
+    ctx.beginPath();ctx.arc(x+p.w/2,top-12,3,0,TAU);ctx.fill();ctx.restore(); }
+  // 중심 주홍 점 (화룡점정 지점)
+  const cx=x+p.w/2;
+  // 화룡점정이 남긴 먹 번짐: 콤보가 높을수록 크고 진하게 봉우리에 스며 남음
+  if(p.stains){ for(const st of p.stains){
+    const g=ctx.createRadialGradient(cx+st.dx,top+2,0,cx+st.dx,top+2,st.r);
+    g.addColorStop(0,`rgba(20,18,15,${st.a})`);g.addColorStop(.6,`rgba(20,18,15,${st.a*.4})`);g.addColorStop(1,'rgba(20,18,15,0)');
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(cx+st.dx,top+2,st.r,0,TAU);ctx.fill(); } }
+  ctx.save();
+  ctx.fillStyle='rgba(178,60,40,0.9)';
+  ctx.beginPath();ctx.ellipse(cx,top+1.5,PERFECT_TOL,2.6,0,0,TAU);ctx.fill();
+  ctx.restore();
+  // 봉우리 위 난초 한 포기(장식)
+  if(p.w>44 && s%3===0){ ctx.strokeStyle='rgba(50,52,44,0.6)';ctx.lineWidth=1.1;
+    for(let i=0;i<4;i++){ const bx=x+6+nz1(s+i)*8;
+      ctx.beginPath();ctx.moveTo(bx,top);
+      ctx.quadraticCurveTo(bx+4+i*2,top-9-i*2,bx+9+i*4+Math.sin(t*1.4+i)*2,top-13-i*3);
+      ctx.stroke(); } }
+  ctx.restore();
+}
+
+/* ---------- 선비 캐릭터 ---------- */
+function drawScholar(x,feetY,walkPh,facing,squat){
+  ctx.save();ctx.translate(x,feetY);ctx.scale(facing,1);
+  const bob=Math.sin(walkPh)*1.6, sq=squat||0;
+  ctx.strokeStyle='#211f1c';ctx.fillStyle='#211f1c';ctx.lineCap='round';
+  // 도포(겉옷): 붓 획 느낌의 옷자락
+  ctx.lineWidth=5.5;
+  ctx.beginPath();ctx.moveTo(0,-20+bob*.4+sq*4);
+  ctx.quadraticCurveTo(3,-10+bob,4+Math.sin(walkPh*.5)*1.5,-2);
+  ctx.stroke();
+  ctx.lineWidth=4;
+  ctx.beginPath();ctx.moveTo(0,-20+bob*.4+sq*4);ctx.quadraticCurveTo(-3,-9,-4-Math.sin(walkPh*.5)*1.5,-2);ctx.stroke();
+  // 걷는 다리 암시
+  ctx.lineWidth=2.2;
+  ctx.beginPath();ctx.moveTo(1,-6);ctx.lineTo(3+Math.sin(walkPh)*3,0);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(-1,-6);ctx.lineTo(-3+Math.sin(walkPh+Math.PI)*3,0);ctx.stroke();
+  // 머리 + 갓
+  ctx.beginPath();ctx.arc(0,-25+bob*.4+sq*4,3.4,0,TAU);ctx.fill();
+  ctx.lineWidth=2.4;ctx.beginPath();ctx.moveTo(-7,-28+bob*.4+sq*4);ctx.lineTo(7,-28+bob*.4+sq*4);ctx.stroke();
+  ctx.lineWidth=1.6;ctx.beginPath();ctx.moveTo(0,-28+bob*.4+sq*4);ctx.lineTo(0,-31+bob*.4+sq*4);ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- 파티클(먹물 방울·번짐) ---------- */
+const particles=[];
+function spawnInk(x,y,n,spd,up){
+  for(let i=0;i<n;i++){ if(particles.length>230)return;
+    particles.push({x,y,vx:(rng()-.5)*spd,vy:-rng()*(up||spd*.7),r:.8+rng()*2.6,life:.5+rng()*.7,t:0}); }
+}
+function spawnBloom(x,y,r,dark,life){
+  particles.push({bloom:true,x,y,r0:6,r1:r,life:life||.7,t:0,dark:dark||1});
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){ const p=particles[i];p.t+=dt;
+    if(p.t>=p.life){particles.splice(i,1);continue;}
+    if(!p.bloom){ p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=380*dt; } }
+}
+function drawParticles(camX){
+  for(const p of particles){ const k=1-p.t/p.life;
+    if(p.bloom){ const r=lerp(p.r0,p.r1,1-k);
+      const g=ctx.createRadialGradient(p.x-camX,p.y,0,p.x-camX,p.y,r);
+      g.addColorStop(0,`rgba(30,28,24,${Math.min(.92,.35*k*p.dark)})`);g.addColorStop(.7,`rgba(30,28,24,${Math.min(.6,.12*k*p.dark)})`);g.addColorStop(1,'rgba(30,28,24,0)');
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(p.x-camX,p.y,r,0,TAU);ctx.fill();
+    } else { ctx.fillStyle=`rgba(30,28,24,${.7*k})`;
+      ctx.beginPath();ctx.arc(p.x-camX,p.y,p.r*k,0,TAU);ctx.fill(); } }
+}
+
+/* ---------- 낙관(도장) ---------- */
+const SEAL_CHARS=['墨','路','一','心','風','雲','山','水','天','玄'];
+const seals=[]; // 이번 판에 찍은 낙관
+function drawSeal(x,y,size,ch,alpha,rot){
+  ctx.save();ctx.translate(x,y);ctx.rotate(rot||0);ctx.globalAlpha=alpha==null?1:alpha;
+  const s=size/2;
+  // 거친 가장자리의 인주: 노이즈 침식 사각
+  ctx.fillStyle='rgba(178,55,38,0.92)';
+  ctx.beginPath();
+  const n=10;
+  for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(-s+u*size,-s+(nz1(i*3.3+size)-.5)*2.4);}
+  for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(s+(nz1(i*5.1)-.5)*2.4,-s+u*size);}
+  for(let i=n;i>=0;i--){const u=i/n;ctx.lineTo(-s+u*size,s+(nz1(i*7.7)-.5)*2.4);}
+  for(let i=n;i>=0;i--){const u=i/n;ctx.lineTo(-s+(nz1(i*9.2)-.5)*2.4,-s+u*size);}
+  ctx.closePath();ctx.fill();
+  // 인주 불균일: 지워진 점들
+  ctx.save();ctx.clip();
+  for(let i=0;i<size*.5;i++){ ctx.fillStyle='rgba(242,236,221,0.5)';
+    ctx.beginPath();ctx.arc((rng()-.5)*size,(rng()-.5)*size,rng()*1.4,0,TAU);ctx.fill(); }
+  ctx.restore();
+  // 글자(전서 느낌 대신 굵은 명조)
+  ctx.fillStyle='#f2ecdd';
+  ctx.font=`700 ${size*.58}px 'Noto Serif KR','Nanum Myeongjo',serif`;
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(ch,0,size*.03);
+  ctx.restore();
+}
+
+/* ---------- 게임 상태 ---------- */
+const G={
+  state:'title',       // title|idle|grow|fall|walk|shift|over
+  peaks:[], stick:{len:0,ang:0,t:0,dryK:0,land:'none'},
+  heroX:0, heroY:GROUND_Y, walkTo:0, walkPh:0,
+  camX:0, camTarget:0,
+  score:0, best:+(localStorage.getItem('meokgil_best')||0),
+  combo:0, maxCombo:0, perfects:0, nears:0,
+  wind:0, rush:0, rushT:0, fading:[],
+  overT:0, msg:'', msgT:0, msgX:0, msgY:0, msgCol:'#211f1c', msgSize:19,
+  mode:'classic', time:TIME_LIMIT, tStarted:false, tBonusT:0, lastTick:99, overKind:'', overFrom:'',
+  inkLvl:0, shake:0, flash:0, botMode:(new URLSearchParams(location.search).get('mode')==='time')?'time':'classic',
+  seenGuide:!!localStorage.getItem('meokgil_seen'),
+  bot:new URLSearchParams(location.search).has('bot'),
+  botT:0, paused:false, wobble:0, preHold:null, botLen:null,
+  t:0
+};
+function showMsg(txt,x,y,col,size){ G.msg=txt;G.msgT=1.1;G.msgX=x;G.msgY=y;G.msgCol=col||'#211f1c';G.msgSize=size||19; }
+const bestKey=()=>G.mode==='time'?'meokgil_best_time':'meokgil_best';
+const inRect=(x,y,b)=>x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h;
+const TB={classic:{x:W/2-120,y:470,w:240,h:58},time:{x:W/2-120,y:544,w:240,h:58}};   // 타이틀 모드 선택 버튼
+const OVER_BTN={x:W/2-70,y:H*.84,w:140,h:42}, PAUSE_BTN={x:W/2-70,y:H/2+56,w:140,h:42};
+function startGame(mode){ G.mode=mode; G.best=+(localStorage.getItem(bestKey())||0); resetGame(); AU.windAmb(); }
+function toTitle(){ G.state='title'; G.paused=false; G.score=0; G.combo=0; G.inkLvl=0; pressing=false; AU.holdStop(); SEA.reset(); particles.length=0; G.camX=0; }
+
+function resetGame(){
+  G.peaks=[]; G.score=0; G.combo=0; G.maxCombo=0; G.perfects=0; G.nears=0;
+  G.rush=0; G.rushT=0; G.preHold=null; G.fading.length=0; particles.length=0; seals.length=0;
+  G.time=TIME_LIMIT; G.tStarted=false; G.tBonusT=0; G.lastTick=99; G.overKind=''; G.overFrom=''; G.inkLvl=0; G.shake=0; G.flash=0; G.botLen=null;
+  SEA.reset(); SEA.bannerT=2.4;
+  const w0=86;
+  const p0=makePeak(70, w0); G.peaks.push(p0);
+  spawnPeak();
+  G.camX=p0.x-70; G.camTarget=G.camX;
+  G.heroX=p0.x+p0.w-3; G.heroY=peakTop(p0,0);
+  G.stick={len:0,ang:0,t:0,dryK:0,land:'none'};
+  newWind();
+  G.state='idle';
+  AU.layer=1;
+}
+function difficulty(){ return clamp(G.score/60,0,1); }
+function spawnPeak(){
+  const prev=G.peaks[G.peaks.length-1];
+  const d=difficulty();
+  const gap=lerp(70,240,rng()*.7+d*.5)+rng()*40;
+  let w=lerp(88,42,rng()*.75+d*.45);
+  let type='normal';
+  const r=rng();
+  if(r<.09&&G.score>6){type='gold';}
+  else if(r<.20&&G.score>10){type='narrow';w=30+rng()*10;}
+  else if(r<.30&&G.score>8){type='cloud';w=52+rng()*16;}
+  const p=makePeak(prev.x+prev.w+gap,Math.round(w),type);
+  G.peaks.push(p);
+  if(G.peaks.length>4)G.peaks.shift();
+}
+function newWind(){
+  // -2..2 단계 바람. 초반엔 약하게
+  const maxLvl=G.score<5?1:2;
+  G.wind=Math.round((rng()*2-1)*maxLvl);
+  if(rng()<.25)G.wind=0;
+}
+function rootX(){ const p=G.peaks[0]; return p.x+p.w; }
+function effLen(len){ if(G.rush>0)return len; return len + G.wind*(9+len*.055); }
+
+/* 판정 */
+function judge(){
+  const tip=rootX()+effLen(G.stick.len);
+  const p=G.peaks[1];
+  const cx=p.x+p.w/2;
+  if(Math.abs(tip-cx)<=PERFECT_TOL)return 'perfect';
+  if(tip>=p.x&&tip<=p.x+p.w){
+    if(tip-p.x<=NEAR_TOL||p.x+p.w-tip<=NEAR_TOL)return 'near';
+    return 'good';
+  }
+  return 'miss';
+}
+
+/* ---------- 입력 ---------- */
+let pressing=false;
+function pressStart(x,y){
+  AU.unlock();
+  if(G.paused){ clickPause(x,y); return; }
+  if(G.state==='title'){
+    if(hitButton(x,y))return;
+    if(inRect(x,y,TB.classic))startGame('classic'); else if(inRect(x,y,TB.time))startGame('time');
+    return; }
+  if(G.state==='over'){ if(G.overT>.5){ if(inRect(x,y,OVER_BTN))toTitle(); else startGame(G.mode); } return; }
+  if(hitButton(x,y))return;
+  if(G.state==='walk'){ // 걷는 도중에도 미리 먹을 머금기(연속 플레이)
+    if(!pressing){ pressing=true; G.preHold=0; AU.holdStart(); }
+    return; }
+  if(G.state!=='idle')return;
+  pressing=true; G.state='grow'; G.stick.len=0; AU.holdStart();
+  if(G.mode==='time'&&!G.tStarted){ G.tStarted=true; }   // 타임어택: 첫 획을 긋는 순간부터 시간이 흐름
+}
+function pressEnd(){
+  pressing=false;
+  AU.holdStop();
+  if(G.state!=='grow')return;
+  if(G.stick.len<24){ G.state='idle'; G.stick.len=0; return; } // 너무 짧은 탭은 무시
+  AU.whoosh();
+  G.state='fall'; G.stick.t=0;
+  G.stick.dryK=clamp((G.stick.len-INK_FULL)/(INK_MAX-INK_FULL),0,1);
+}
+function toLogical(e){
+  const r=cv.getBoundingClientRect();
+  const cx=(e.touches?e.touches[0].clientX:e.clientX), cy=(e.touches?e.touches[0].clientY:e.clientY);
+  return [(cx-r.left)/r.width*W,(cy-r.top)/r.height*H];
+}
+cv.addEventListener('pointerdown',e=>{e.preventDefault();const[x,y]=toLogical(e);pressStart(x,y);});
+window.addEventListener('pointerup',e=>{pressEnd();});
+window.addEventListener('pointercancel',()=>pressEnd());
+window.addEventListener('keydown',e=>{
+  if(G.state==='title'&&!e.repeat){
+    if(e.code==='Space'||e.code==='Enter'){AU.unlock();startGame('classic');return;}
+    if(e.code==='KeyT'){AU.unlock();startGame('time');return;} }
+  if(e.code==='Space'&&!e.repeat){const r=cv.getBoundingClientRect();pressStart(r.left+1,0);}
+  if(e.code==='KeyP'&&(G.state==='idle'||G.state==='grow'||G.state==='fall'||G.state==='walk'||G.state==='shift'))togglePause();
+});
+window.addEventListener('keyup',e=>{if(e.code==='Space')pressEnd();});
+
+/* ---------- 버튼(일시정지·음소거) ---------- */
+const BTN={pause:{x:W-44,y:14,w:30,h:30}};
+function hitButton(x,y){
+  for(const k in BTN){const b=BTN[k];
+    if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h){
+      togglePause();
+      return true; } }
+  return false;
+}
+function togglePause(){
+  if(G.state==='title'||G.state==='over')return;
+  G.paused=!G.paused; if(G.paused)AU.holdStop();
+}
+function clickPause(x,y){
+  // 일시정지 화면: '타이틀로' 버튼이면 타이틀, 아무 곳이나 누르면 해제
+  if(inRect(x,y,PAUSE_BTN)){ toTitle(); return; }
+  G.paused=false;
+}
+
+/* ---------- 업데이트 ---------- */
+function endTime(){ AU.holdStop(); pressing=false; G.preHold=null; G.overFrom=G.state; G.state='over'; G.overKind='time'; G.overT=0; G.combo=0; AU.gong(); }
+// 화룡점정 연출: 콤보 k가 오를수록 먹 번짐이 크고 진해지고, 봉우리에 얼룩이 남고, 화면이 먹으로 물든다
+function perfectFX(p,c){
+  const cx=p.x+p.w/2, ty=peakTop(p,G.t), k=Math.min(c,10);
+  spawnBloom(cx,ty,44+k*9,1+k*.28,.7+k*.06);
+  if(c>=3)spawnBloom(cx,ty-6,30+k*5,1.2+k*.3,.9+k*.05);
+  if(c>=6)spawnBloom(cx+(rng()-.5)*30,ty-14,60+k*4,.8+k*.1,1.1);
+  spawnInk(cx,ty,26+k*5,150+k*12,90+k*8);
+  (p.stains=p.stains||[]).push({dx:(rng()-.5)*10,r:12+k*3.2,a:Math.min(.85,.22+k*.07)});
+  G.shake=Math.min(1,.3+k*.08); G.flash=Math.min(.5,.12+k*.035);
+}
+function update(dt){
+  G.t+=dt;
+  if(G.paused)return;
+  SEA.update(dt);
+  G.shake=Math.max(0,G.shake-dt*4); G.flash=Math.max(0,G.flash-dt*1.6);
+  G.inkLvl+=(Math.min(1,G.combo/8)-G.inkLvl)*Math.min(1,dt*(G.combo>0?2.2:4));
+  if(G.tBonusT>0)G.tBonusT-=dt;
+  // 타임어택 타이머 (첫 획 이후, 결과 화면 전까지)
+  if(G.mode==='time'&&G.tStarted&&G.state!=='over'&&G.state!=='title'){
+    G.time-=dt;
+    if(G.time>0&&G.time<=5&&Math.ceil(G.time)!==G.lastTick){ G.lastTick=Math.ceil(G.time); AU.tick(); }
+    if(G.time<=0){ G.time=0; endTime(); }
+  }
+  updateParticles(dt);
+  for(let i=G.fading.length-1;i>=0;i--){const f=G.fading[i];f.alpha-=dt*2.2;if(f.alpha<=0)G.fading.splice(i,1);}
+  if(G.msgT>0)G.msgT-=dt;
+  if(G.rush>0){ G.rushT-=dt; if(G.rushT<=0){G.rush=0;AU.layer=Math.max(1,AU.layer-1);} }
+  AU.bgmTick(dt);
+  if(G.bot)botUpdate(dt);
+  if(G.state==='title')return;
+
+  switch(G.state){
+  case 'grow':{
+    G.stick.len=Math.min(INK_MAX,G.stick.len+GROW_SPEED*dt);
+    AU.holdTick(G.stick.len);
+    if(G.stick.len>=INK_MAX)pressEnd();   // 최대면 자동 릴리스
+    break; }
+  case 'fall':{
+    G.stick.t+=dt/FALL_TIME;
+    const e=G.stick.t<1? (G.stick.t*G.stick.t) : 1;  // ease-in: 쾅 하고 넘어감
+    G.stick.ang=e*Math.PI/2;
+    if(G.stick.t>=1){
+      G.stick.land=judge();
+      const tipX=rootX()+effLen(G.stick.len);
+      const p=G.peaks[1];
+      if(G.stick.land==='miss'){
+        spawnInk(tipX,peakTop(p,G.t),10,120,60);
+        const gap=tipX<p.x? Math.round(p.x-tipX) : Math.round(tipX-(p.x+p.w));
+        showMsg((tipX<p.x?`아깝다! ${gap}px 모자람`:`아깝다! ${gap}px 넘침`)+(G.mode==='time'?` · −${TIME_PENALTY}초`:''),tipX,GROUND_Y-80,'#8a3a28');
+        AU.fallSnd();
+        if(G.mode==='time'){ G.time=Math.max(0,G.time-TIME_PENALTY); G.combo=0; G.state='retry'; G.overT=0; }   // 타임어택: 감점 후 같은 자리에서 재도전
+        else{ G.state='over'; G.overT=0; }
+      }else{
+        // 다리 착지: 먹 튐
+        spawnInk(tipX,peakTop(p,G.t),G.stick.land==='perfect'?26:12,150,90);
+        G.heroY=peakTop(G.peaks[0],G.t);
+        G.walkTo=p.x+p.w-4;
+        G.camFrom=G.camX;             // 걷기와 동시에 카메라가 미끄러지도록
+        G.state='walk';
+        spawnPeak();                  // 다음 봉우리를 미리 생성(스크롤인, 팝인 방지)
+        newWind();                    // 바람도 미리 갱신: 걷는 동안 다음 획의 바람을 보고 계획할 수 있게
+        if(G.stick.land==='perfect'){
+          seals.push(SEAL_CHARS[Math.floor(rng()*SEAL_CHARS.length)]);
+          G.perfects++; G.combo++;
+          G.maxCombo=Math.max(G.maxCombo,G.combo);
+          AU.stamp(G.combo); perfectFX(p,G.combo);
+          if(G.mode==='time'){ G.time=Math.min(99,G.time+TIME_BONUS); G.tBonusT=1; }
+          showMsg(G.combo>1?`화룡점정 ×${G.combo}`:'화룡점정!',p.x+p.w/2,GROUND_Y-96,'#a03820',22+Math.min(G.combo,8)*2);
+          if(G.combo>=RUSH_COMBO&&G.rush<=0){ G.rush=1;G.rushT=RUSH_TIME;AU.layer=Math.min(4,AU.layer+2);
+            showMsg('일필휘지!',W/2+G.camX,180,'#a03820'); }
+        }else{
+          AU.pluck(392,.2,.4);
+          G.combo=0;
+          if(G.stick.land==='near'){ G.nears++; AU.heart(); G.wobble=1;
+            showMsg('아슬아슬…',tipX,GROUND_Y-96,'#5a5348'); }
+        }
+      }
+    }
+    break; }
+  case 'walk':{
+    const spd=(WALK_BASE+G.maxCombo*14)*(G.rush>0?1.5:1);
+    G.heroX+=spd*dt; G.walkPh+=dt*13;
+    // 카메라: 걷기 진행률에 맞춰 부드럽게(스무스스텝) 다음 봉우리로 스크롤.
+    // 걷기 속도=콤보 템포이므로 스크롤도 자동으로 콤보에 연동됨
+    const wk=clamp((G.heroX-rootX())/((G.walkTo-rootX())||1),0,1);
+    G.camX=lerp(G.camFrom,G.peaks[1].x-70,wk*wk*(3-2*wk));
+    if(pressing&&G.preHold!=null)G.preHold+=dt;   // 걷기 중 미리 머금은 먹
+    if(G.wobble>0){G.wobble=Math.max(0,G.wobble-dt*1.4);
+      if(rng()<dt*8)spawnInk(G.heroX,peakTop(G.peaks[1],G.t)+2,1,40,30);}
+    if(G.heroX>=G.walkTo){
+      // 점수 정산
+      const p=G.peaks[1];
+      let pt=G.stick.land==='perfect'?2:1;
+      if(p.type==='gold')pt+=3;
+      if(p.type==='narrow')pt+=2;
+      if(G.stick.land==='perfect'&&G.combo>=2)pt+=Math.min(G.combo-1,5);
+      if(G.rush>0)pt*=2;
+      if(G.mode==='time')pt=1;               // 타임어택: 점수 = 건넌 다리 수
+      G.score+=pt;
+      showMsg(`+${pt}`,p.x+p.w/2,GROUND_Y-60,'#3a382f');
+      AU.layer=Math.min(4,1+Math.floor(G.score/12));
+      // 건너온 다리는 먹이 옅어지듯 서서히 사라짐(peaks 전환 시 팝아웃/플리커 방지)
+      G.fading.push({root:rootX(),y:peakTop(G.peaks[0],G.t),len:effLen(G.stick.len),dryK:G.stick.dryK,alpha:1});
+      G.stick.len=0; G.stick.ang=0;
+      // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착, 봉우리·바람은 걷기 시작 때 미리 갱신됨)
+      G.peaks.shift();
+      G.camTarget=G.peaks[0].x-70;
+      G.state='shift';
+    }
+    break; }
+  case 'shift':{
+    const d=G.camTarget-G.camX;
+    G.camX+=d*Math.min(1,dt*10);
+    if(Math.abs(d)<1.5){ G.camX=G.camTarget; G.state='idle'; G.stick.len=0;G.stick.ang=0;
+      if(G.score>0)localStorage.setItem('meokgil_seen','1'),G.seenGuide=true;
+      // 걷는 동안 머금어둔 먹 이어가기: 아직 누르는 중이면 그 길이에서 성장, 이미 뗐으면 즉시 발사
+      if(G.preHold!=null){
+        const len=Math.min(INK_MAX,G.preHold*GROW_SPEED); G.preHold=null;
+        if(pressing||len>=24){ G.stick.len=len; G.state='grow'; if(!pressing)pressEnd(); }
+      } }
+    break; }
+  case 'over':{
+    G.overT+=dt;
+    if(G.overKind!=='time')G.heroY+= (180+G.overT*420)*dt;
+    if(G.overT>.5&&G.score>G.best){G.best=G.score;localStorage.setItem(bestKey(),G.best);}
+    break; }
+  case 'retry':{
+    G.overT+=dt; G.heroY+=(180+G.overT*420)*dt;
+    if(G.overT>.75){ const q=G.peaks[0]; G.heroX=q.x+q.w-3; G.heroY=peakTop(q,G.t);
+      G.stick={len:0,ang:0,t:0,dryK:0,land:'none'}; G.preHold=null; G.botLen=null; newWind(); G.state='idle'; }
+    break; }
+  }
+}
+
+/* ---------- 봇(자동 플레이, ?bot=1) ---------- */
+function botUpdate(dt){
+  if(G.state==='title'){startGame(G.botMode);return;}
+  if(G.state==='over'){G.botT+=dt;if(G.botT>1){G.botT=0;startGame(G.mode);}return;}
+  if(G.state==='idle'){
+    const p=G.peaks[1];
+    const need=p.x+p.w/2-rootX();
+    // 바람 보정 포함 목표 길이
+    let len=need; if(G.rush<=0)len=need-G.wind*(9+need*.055);
+    len+=(rng()-.5)*10;
+    G.botHold=len/GROW_SPEED; G.botT=0; pressStart(10,10);
+  }
+  // 걷는 동안 미리 홀드(연속 플레이): 남은 걷기 시간에 맞춰 누르고, 목표 길이에 뗌.
+  // 바람은 걷기 시작 때 이미 갱신되므로 확정된 바람으로 계산 가능
+  if(G.state==='walk'&&G.peaks[2]){
+    const cur=G.peaks[1], p=G.peaks[2];
+    const need=p.x+p.w/2-(cur.x+cur.w);
+    let len=need; if(G.rush<=0)len=need-G.wind*(9+need*.055);
+    if(!pressing&&G.preHold==null){
+      G.botLen=len+(rng()-.5)*10;
+      const spd=(WALK_BASE+G.maxCombo*14)*(G.rush>0?1.5:1);
+      const timeLeft=(G.walkTo-G.heroX)/spd;
+      if(timeLeft<=G.botLen/GROW_SPEED)pressStart(10,10);
+    }else if(pressing&&G.preHold!=null&&G.preHold*GROW_SPEED>=G.botLen){
+      G.botLen=null; pressEnd();
+    }
+  }
+  // 성장 시작 후에도 누르고 있는 경우: 목표 길이에 뗌
+  if(G.state==='grow'&&G.botLen==null){
+    const p=G.peaks[1];
+    const need=p.x+p.w/2-rootX();
+    let len=need; if(G.rush<=0)len=need-G.wind*(9+need*.055);
+    G.botLen=len+(rng()-.5)*10;
+  }
+  if(G.state==='grow'&&G.botLen!=null&&G.stick.len>=G.botLen){G.botLen=null;pressEnd();}
+}
+
+/* ---------- 렌더 ---------- */
+// 먹 번짐 배경: 화룡점정 콤보가 쌓일수록 화면 가장자리가 먹으로 짙게 물듦
+function drawInkWash(){
+  const L=G.inkLvl; if(L<.01)return;
+  ctx.save();
+  let g=ctx.createLinearGradient(0,0,0,H*.24);g.addColorStop(0,`rgba(28,26,22,${.26*L})`);g.addColorStop(1,'rgba(28,26,22,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H*.24);
+  g=ctx.createLinearGradient(0,H,0,H*.58);g.addColorStop(0,`rgba(28,26,22,${.36*L})`);g.addColorStop(1,'rgba(28,26,22,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,H*.58,W,H*.42);
+  const bx=[20,400,60,370,10,410,140,300,210],by=[200,260,520,600,420,120,700,40,730];
+  for(let i=0;i<bx.length;i++){
+    const r=70+50*nz1(i*3.1+G.t*.3), a=.34*L*(.55+.45*nz1(i*1.7+G.t*.5));
+    const rg=ctx.createRadialGradient(bx[i],by[i],0,bx[i],by[i],r);
+    rg.addColorStop(0,`rgba(28,26,22,${a})`);rg.addColorStop(1,'rgba(28,26,22,0)');
+    ctx.fillStyle=rg;ctx.beginPath();ctx.arc(bx[i],by[i],r,0,TAU);ctx.fill(); }
+  ctx.restore();
+}
+function render(){
+  ctx.save();
+  if(G.shake>.01&&!G.paused)ctx.translate((Math.random()-.5)*G.shake*7,(Math.random()-.5)*G.shake*7);
+  renderScene();
+  ctx.restore();
+  if(G.flash>.01&&!G.paused&&G.state!=='title'){ ctx.save();ctx.fillStyle=`rgba(28,26,22,${G.flash*.5})`;ctx.fillRect(0,0,W,H);ctx.restore(); }
+}
+function renderScene(){
+  ctx.clearRect(0,0,W,H);
+  BG.draw(G.camX,G.wind,G.t);
+  drawInkWash();
+
+  if(G.state==='title'){ SEA.drawFront(); renderTitle(); renderButtons(false); return; }
+
+  // 봉우리
+  for(const p of G.peaks)drawPeak(p,G.camX,G.t);
+
+  const p0=G.peaks[0], rx=rootX()-G.camX, ry=peakTop(p0,G.t);
+
+  // 붓 획 / 다리
+  if(G.state==='grow'||G.state==='fall'||G.state==='walk'||G.state==='shift'||G.state==='over'||G.state==='retry'){
+    if(G.stick.len>0){
+      let drawLen=G.stick.len, ang=G.stick.ang;
+      if(G.state!=='grow'){ const k=Math.min(1,G.stick.t); drawLen=lerp(G.stick.len,effLen(G.stick.len),k); ang=Math.min(Math.PI/2,G.stick.ang); }
+      const tone=strokeTone(drawLen);
+      // 넘어간 다리는 약간 아치로(바람에 휜 획)
+      ctx.save();
+      if(ang>=Math.PI/2-.01){
+        // 완전히 놓인 다리: 수평 획
+        drawStroke(rx,ry,Math.PI/2,drawLen,tone,G.t|0,G.stick.dryK);
+      }else{
+        drawStroke(rx,ry,ang,drawLen,tone,G.t|0,G.stick.dryK*.3);
+      }
+      ctx.restore();
+    }
+  }
+
+  // 건너온 다리 잔영(서서히 옅어지며 살짝 가라앉음)
+  for(const f of G.fading){
+    if(f.len>0&&f.alpha>0){ ctx.save(); ctx.globalAlpha=Math.max(0,f.alpha)*.95;
+      drawStroke(f.root-G.camX,f.y+(1-f.alpha)*36,Math.PI/2,f.len,strokeTone(f.len),G.t|0,f.dryK);
+      ctx.restore(); }
+  }
+
+  // 첫 안내: 유령 획
+  if(G.state==='idle'&&!G.seenGuide){
+    const p=G.peaks[1];
+    const need=(p.x+p.w/2)-rootX();
+    ctx.save();ctx.globalAlpha=.35+.2*Math.sin(G.t*4);
+    drawStroke(rx,ry,Math.PI/2,need,.5,7,0);
+    ctx.restore();
+    ctx.fillStyle='rgba(40,38,32,0.75)';
+    ctx.font='16px serif';ctx.textAlign='center';
+    ctx.fillText('꾹 눌러 붓에 먹을 머금고',W/2,H*.30);
+    ctx.fillText('놓으면 획이 넘어가 다리가 됩니다',W/2,H*.30+24);
+    ctx.fillText('주홍 점에 닿으면 화룡점정!',W/2,H*.30+48);
+  }
+
+  // 파티클
+  drawParticles(G.camX);
+
+  // 선비
+  const heroScreenX=G.heroX-G.camX;
+  const falling=(G.state==='over'&&G.overKind!=='time')||G.state==='retry';
+  const st=(G.state==='over'&&G.overKind==='time')?G.overFrom:G.state;
+  if(falling){
+    ctx.save();ctx.translate(heroScreenX,G.heroY);ctx.rotate(G.overT*4);
+    drawScholar(0,0,0,1,0);ctx.restore();
+  }else if(st==='walk'){
+    const p1=G.peaks[1];
+    const k=clamp((G.heroX-rootX())/(G.walkTo-rootX()||1),0,1);
+    const y=lerp(peakTop(p0,G.t),peakTop(p1,G.t),k);
+    const squat=G.wobble>0?Math.sin(G.t*30)*G.wobble:0;
+    drawScholar(heroScreenX,y,G.walkPh,1,squat);
+  }else{
+    drawScholar(heroScreenX,peakTop(p0,G.t),st==='idle'?Math.sin(G.t*2)*.5:G.walkPh,1,0);
+  }
+
+  SEA.drawFront();
+  renderHUD();
+  SEA.drawBanner();
+  if(G.state==='over'&&G.overT>.8)renderResult();
+  if(G.paused)renderPause();
+  if(G.rush>0){ ctx.save();ctx.globalAlpha=.10+.03*Math.sin(G.t*6);
+    ctx.fillStyle='#c8743c';ctx.fillRect(0,0,W,H);ctx.restore(); }
+}
+
+function renderHUD(){
+  // 점수
+  ctx.save();
+  ctx.textAlign='center';
+  ctx.fillStyle='rgba(33,31,28,0.92)';
+  ctx.font=`700 ${G.state==='grow'?44:38}px 'Noto Serif KR',serif`;
+  ctx.fillText(G.score,W/2,64);
+  ctx.font='13px serif';ctx.fillStyle='rgba(33,31,28,0.55)';
+  ctx.fillText(G.mode==='time'?`건넌 다리 · 최고 ${G.best}`:`최고 ${G.best}`,W/2,86);
+  // 필운(콤보)
+  if(G.combo>0){ ctx.fillStyle='#a03820';ctx.font='700 15px serif';
+    ctx.fillText(`필운 ×${G.combo}`,W/2,108); }
+  // 러시 바
+  if(G.rush>0){ const k=G.rushT/RUSH_TIME;
+    ctx.fillStyle='rgba(160,56,32,0.85)';ctx.fillRect(W/2-60,118,120*k,5);
+    ctx.font='700 14px serif';ctx.fillStyle='#a03820';
+    ctx.fillText(G.mode==='time'?'일필휘지 — 바람 무시 · 걸음 1.5배':'일필휘지 — 점수 2배 · 바람 무시',W/2,142); }
+  // 바람 지표
+  ctx.textAlign='left';ctx.font='13px serif';ctx.fillStyle='rgba(60,58,50,0.8)';
+  const wv=G.rush>0?0:G.wind;
+  const arrow=wv===0?'—':(wv>0?'→':'←');
+  ctx.fillText(`風 ${arrow} ${wv===0?'고요함':'·'.repeat(Math.abs(wv))+'●'}`,16,32);
+  // 계절 표시
+  const SS=SEASONS[SEA.cur]; ctx.fillStyle=`rgba(${SS.col},.9)`;ctx.font='700 13px serif';
+  ctx.fillText(`${SS.n} ${SS.t}`,16,G.mode==='time'?86:54);
+  // 타임어택: 남은 시간 바 + 숫자
+  if(G.mode==='time'){
+    const low=G.time<10, k=clamp(G.time/TIME_LIMIT,0,1);
+    ctx.fillStyle='rgba(33,31,28,0.12)';ctx.fillRect(0,0,W,6);
+    ctx.fillStyle=low?'#a03820':'rgba(33,31,28,0.75)';ctx.fillRect(0,0,W*k,6);
+    ctx.font='700 24px serif';ctx.fillStyle=low?'#a03820':'rgba(33,31,28,0.92)';
+    ctx.fillText(`時 ${G.time.toFixed(1)}`,16,62);
+    if(G.tBonusT>0){ ctx.globalAlpha=clamp(G.tBonusT,0,1);ctx.fillStyle='#3a6a3a';ctx.font='700 14px serif';ctx.fillText(`+${TIME_BONUS}`,118,62-(1-G.tBonusT)*8);ctx.globalAlpha=1; }
+    if(!G.tStarted){ ctx.font='12px serif';ctx.fillStyle='rgba(60,58,50,0.7)';ctx.fillText('첫 획을 긋는 순간 시간이 흐릅니다',16,104); }
+  }
+  // 플로팅 메시지
+  if(G.msgT>0){ ctx.globalAlpha=clamp(G.msgT*1.6,0,1);
+    ctx.textAlign='center';ctx.font=`700 ${G.msgSize}px serif`;ctx.fillStyle=G.msgCol;
+    const rise=(1.1-G.msgT)*24, pop=1+.45*clamp((G.msgT-.9)/.2,0,1);   // 뜰 때 톡 커졌다 가라앉음
+    const hw=ctx.measureText(G.msg).width*pop/2+10, mx=clamp(G.msgX-G.camX,hw,W-hw);
+    ctx.save();ctx.translate(mx,G.msgY-rise);ctx.scale(pop,pop);ctx.fillText(G.msg,0,0);ctx.restore();
+    ctx.globalAlpha=1; }
+  ctx.restore();
+  renderButtons(true);
+}
+
+function renderButtons(inGame){
+  ctx.save();
+  for(const k in BTN){ const b=BTN[k];
+    ctx.fillStyle='rgba(242,236,221,0.75)';
+    ctx.strokeStyle='rgba(60,58,50,0.5)';ctx.lineWidth=1;
+    ctx.beginPath();ctx.roundRect(b.x,b.y,b.w,b.h,6);ctx.fill();ctx.stroke();
+    ctx.fillStyle='rgba(50,48,42,0.85)';
+    if(k==='pause'){ ctx.fillRect(b.x+9,b.y+8,4,14);ctx.fillRect(b.x+17,b.y+8,4,14); }
+
+  }
+  ctx.restore();
+}
+
+function renderTitle(){
+  // 안개 낀 타이틀
+  ctx.save();
+  ctx.textAlign='center';
+  ctx.fillStyle='rgba(33,31,28,0.95)';
+  ctx.font=`700 84px 'Noto Serif KR','Nanum Myeongjo',serif`;
+  ctx.fillText('먹길',W/2,H*.30);
+  ctx.font='30px serif';ctx.fillStyle='rgba(33,31,28,0.5)';
+  ctx.fillText('墨 路',W/2,H*.30+52);
+  // 붓 획 장식
+  drawStroke(W/2-70,H*.30+96,Math.PI/2,140,.9,3,0);
+  ctx.font='16px serif';ctx.fillStyle='rgba(60,58,50,0.85)';
+  ctx.fillText('꾹 눌러 먹을 머금고, 놓아 다리를 잇는다',W/2,H*.55);
+  ctx.fillText('바람을 읽고, 주홍 점을 노려라',W/2,H*.55+26);
+  // 모드 선택
+  const bests={classic:+(localStorage.getItem('meokgil_best')||0),time:+(localStorage.getItem('meokgil_best_time')||0)};
+  const defs=[['classic','기본 모드','끊기면 끝 · 최고 '+bests.classic],['time','타임어택',`${TIME_LIMIT}초 안에 최대한 많이 · 최고 ${bests.time}개`]];
+  for(const [k,name,sub] of defs){ const b=TB[k];
+    ctx.fillStyle='rgba(242,236,221,0.88)';ctx.strokeStyle='rgba(33,31,28,0.85)';ctx.lineWidth=2.2;
+    ctx.beginPath();ctx.roundRect(b.x,b.y,b.w,b.h,8);ctx.fill();ctx.stroke();
+    ctx.strokeStyle='rgba(33,31,28,0.28)';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(b.x+4,b.y+4,b.w-8,b.h-8,5);ctx.stroke();
+    ctx.fillStyle='rgba(33,31,28,0.95)';ctx.font='700 21px serif';ctx.fillText(name,W/2,b.y+27);
+    ctx.fillStyle=k==='time'?'#8a3a28':'rgba(60,58,50,0.8)';ctx.font='12px serif';ctx.fillText(sub,W/2,b.y+45); }
+  drawSeal(W-64,H-64,34,'墨',.85,-.06);
+  ctx.font='11px serif';ctx.fillStyle='rgba(60,58,50,0.45)';
+  ctx.fillText('bridge-jump 오마주 · 붓 획 기법 참고 ink-orchid-painting',W/2,H-16);
+  ctx.restore();
+}
+
+function renderResult(){
+  ctx.save();
+  ctx.fillStyle='rgba(242,236,221,0.88)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='rgba(33,31,28,0.9)';
+  ctx.font='13px serif';ctx.fillStyle='rgba(60,58,50,0.6)';
+  ctx.fillText(G.mode==='time'?`타임어택 · ${TIME_LIMIT}초`:'기본 모드',W/2,112);
+  ctx.fillStyle='rgba(33,31,28,0.9)';ctx.font='700 30px serif';
+  ctx.fillText(G.overKind==='time'?'시간 종료':'길이 끊겼다',W/2,150);
+  ctx.font='700 64px serif';
+  ctx.fillText(G.score,W/2,230);
+  if(G.score>=G.best&&G.score>0){ ctx.fillStyle='#a03820';ctx.font='700 16px serif';ctx.fillText('새 기록!',W/2,258); }
+  ctx.fillStyle='rgba(60,58,50,0.75)';ctx.font='15px serif';
+  ctx.fillText(`${G.mode==='time'?'건넌 다리 · ':''}최고 ${G.best} · 화룡점정 ${G.perfects} · 최고 필운 ×${G.maxCombo} · 아슬아슬 ${G.nears}`,W/2,292);
+  // 오늘의 낙관
+  if(seals.length){
+    ctx.fillText('이번 판의 낙관',W/2,340);
+    const n=Math.min(seals.length,10), s=34, gap=8;
+    const x0=W/2-(n*s+(n-1)*gap)/2+s/2;
+    for(let i=0;i<n;i++)drawSeal(x0+i*(s+gap),382,s,seals[i],.9,(nz1(i*3.3)-.5)*.2);
+  }
+  ctx.globalAlpha=.5+.5*Math.sin(G.t*3);
+  ctx.fillStyle='#8a3a28';ctx.font='700 19px serif';
+  ctx.fillText('터치하여 다시 잇기',W/2,H*.72);
+  ctx.globalAlpha=1;
+  const ob=OVER_BTN; ctx.fillStyle='rgba(242,236,221,0.9)';ctx.strokeStyle='rgba(33,31,28,0.8)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.roundRect(ob.x,ob.y,ob.w,ob.h,7);ctx.fill();ctx.stroke();
+  ctx.fillStyle='rgba(33,31,28,0.9)';ctx.font='700 16px serif';ctx.fillText('타이틀로',W/2,ob.y+27);
+  ctx.restore();
+}
+
+function renderPause(){
+  ctx.save();
+  ctx.fillStyle='rgba(30,28,24,0.45)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';ctx.fillStyle='#f2ecdd';
+  ctx.font='700 30px serif';
+  ctx.fillText('붓을 멈춤',W/2,H/2-10);
+  ctx.font='15px serif';
+  ctx.fillText('터치하여 계속',W/2,H/2+24);
+  const pb=PAUSE_BTN; ctx.fillStyle='rgba(242,236,221,0.9)';ctx.strokeStyle='rgba(242,236,221,0.9)';
+  ctx.beginPath();ctx.roundRect(pb.x,pb.y,pb.w,pb.h,7);ctx.fill();
+  ctx.fillStyle='rgba(33,31,28,0.9)';ctx.font='700 16px serif';ctx.fillText('타이틀로',W/2,pb.y+27);
+  ctx.restore();
+}
+
+/* ---------- 메인 루프 ---------- */
+let lastT=performance.now();
+function loop(now){
+  const dt=Math.min(.05,(now-lastT)/1000); lastT=now;
+  if(G.state==='title'&&!G.bot){ G.t+=dt; SEA.update(dt); }
+  else update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+BG.init();
+if(G.bot){window.__G=G;window.__AU=AU;window.__SEA=SEA;}
+SEA.reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
