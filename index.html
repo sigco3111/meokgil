@@ -284,10 +284,10 @@ function drawStroke(x,y,ang,len,tone,seed,dryK){
     gr.addColorStop(1,`rgba(28,26,22,${A[seg].toFixed(3)})`);
     ctx.fillStyle=gr;ctx.fill();
   }
-  // 끝의 먹 고임(블롯)
-  if(len>30){ const bl=ctx.createRadialGradient(0,-len,0,0,-len,7+dryK*6);
+  // 끝의 먹 고임(블롯) — 중심을 획 안쪽으로 두어 시각적 끝점이 논리 길이와 일치하게
+  if(len>30){ const br=7+dryK*6, by=-len+br*.8; const bl=ctx.createRadialGradient(0,by,0,0,by,br);
     bl.addColorStop(0,`rgba(28,26,22,${tone*.8})`);bl.addColorStop(1,'rgba(28,26,22,0)');
-    ctx.fillStyle=bl;ctx.beginPath();ctx.arc(0,-len,7+dryK*6,0,TAU);ctx.fill(); }
+    ctx.fillStyle=bl;ctx.beginPath();ctx.arc(0,by,br,0,TAU);ctx.fill(); }
   ctx.restore();
 }
 
@@ -306,7 +306,7 @@ function drawPeak(p,camX,t){
   const tone = p.type==='gold' ? .55 : .8;
   ctx.beginPath();
   const n=Math.max(4,Math.floor(p.w/10));
-  ctx.moveTo(x-6,top+4);
+  ctx.moveTo(x-2,top+3); // 판정 기준선(p.x)과 시각 가장자리를 맞춤
   for(let i=0;i<=n;i++){ const u=i/n, px=x+u*p.w;
     ctx.lineTo(px, top + (nz1(s*.13+i*2.7)-.5)*5); }
   for(let i=n;i>=0;i--){ const u=i/n, px=x+u*p.w;
@@ -318,13 +318,13 @@ function drawPeak(p,camX,t){
   ctx.fillStyle=gr;ctx.fill();
   // 겨울: 봉우리에 쌓인 눈
   const swp=SEA.w[3];
-  if(swp>.02){ ctx.fillStyle=`rgba(250,252,255,${.92*swp})`;ctx.beginPath();ctx.moveTo(x-6,top+4);
+  if(swp>.02){ ctx.fillStyle=`rgba(250,252,255,${.92*swp})`;ctx.beginPath();ctx.moveTo(x-2,top+3);
     for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(x+u*p.w,top+(nz1(s*.13+i*2.7)-.5)*5);}
     for(let i=n;i>=0;i--){const u=i/n;ctx.lineTo(x+u*p.w,top+6+nz1(s*.4+i*1.9)*7);}
     ctx.closePath();ctx.fill(); }
   // 꼭대기 잇기 지점 강조(묵선)
   ctx.strokeStyle='rgba(25,24,20,0.85)';ctx.lineWidth=2;ctx.lineCap='round';
-  ctx.beginPath();ctx.moveTo(x-4,top+1);
+  ctx.beginPath();ctx.moveTo(x-1.5,top+1);
   for(let i=0;i<=n;i++){const u=i/n;ctx.lineTo(x+u*p.w, top+(nz1(s*.13+i*2.7)-.5)*5-1);}
   ctx.stroke();
   // 금봉 장식
@@ -669,7 +669,8 @@ function update(dt){
       showMsg(`+${pt}`,p.x+p.w/2,GROUND_Y-60,'#3a382f');
       AU.layer=Math.min(4,1+Math.floor(G.score/12));
       // 건너온 다리는 먹이 옅어지듯 서서히 사라짐(peaks 전환 시 팝아웃/플리커 방지)
-      G.fading.push({root:rootX(),y:peakTop(G.peaks[0],G.t),len:effLen(G.stick.len),dryK:G.stick.dryK,alpha:1});
+      { const eff=effLen(G.stick.len), fdy=peakTop(G.peaks[1],G.t)-peakTop(G.peaks[0],G.t);
+        G.fading.push({root:rootX(),y:peakTop(G.peaks[0],G.t),len:Math.hypot(eff,fdy),ang:Math.atan2(eff,-fdy),dryK:G.stick.dryK,alpha:1}); }
       G.stick.len=0; G.stick.ang=0;
       // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착, 봉우리·바람은 걷기 시작 때 미리 갱신됨)
       G.peaks.shift();
@@ -777,17 +778,30 @@ function renderScene(){
   // 붓 획 / 다리
   if(G.state==='grow'||G.state==='fall'||G.state==='walk'||G.state==='shift'||G.state==='over'||G.state==='retry'){
     if(G.stick.len>0){
+      // 구름 봉우리처럼 발판이 오르내리면 다리도 그 꼭대기에 맞춰 기울인다(끝점이 발판 표면에 닿도록)
+      const p1=G.peaks[1];
+      const dy=(G.state!=='grow'&&p1)?peakTop(p1,G.t)-ry:0;
+      const eff=effLen(G.stick.len);
+      const landLen=Math.hypot(eff,dy), landAng=Math.atan2(eff,-dy);
       let drawLen=G.stick.len, ang=G.stick.ang;
-      if(G.state!=='grow'){ const k=Math.min(1,G.stick.t); drawLen=lerp(G.stick.len,effLen(G.stick.len),k); ang=Math.min(Math.PI/2,G.stick.ang); }
+      if(G.state!=='grow'){ const k=Math.min(1,G.stick.t), e=k*k; drawLen=lerp(G.stick.len,landLen,k); ang=e*landAng; }
       const tone=strokeTone(drawLen);
-      // 넘어간 다리는 약간 아치로(바람에 휜 획)
       ctx.save();
-      if(ang>=Math.PI/2-.01){
-        // 완전히 놓인 다리: 수평 획
-        drawStroke(rx,ry,Math.PI/2,drawLen,tone,G.t|0,G.stick.dryK);
+      if(G.state!=='grow'&&G.stick.t>=1){
+        // 완전히 놓인 다리
+        drawStroke(rx,ry,landAng,drawLen,tone,G.t|0,G.stick.dryK);
       }else{
         drawStroke(rx,ry,ang,drawLen,tone,G.t|0,G.stick.dryK*.3);
       }
+      ctx.restore();
+    }
+    // 바람 눈금: 홀드 중 붉은 선이 판정 기준 유효 길이(바람 반영)를 가리킨다
+    if(G.state==='grow'&&G.rush<=0&&G.wind!==0&&G.stick.len>=24){
+      const ey=ry-effLen(G.stick.len);
+      ctx.save();ctx.globalAlpha=.85;ctx.fillStyle='#a03820';
+      ctx.fillRect(rx-9,ey-1.3,18,2.6);
+      ctx.font='700 11px serif';ctx.textAlign='left';
+      ctx.fillText('風',rx+12,ey+4);
       ctx.restore();
     }
   }
@@ -795,7 +809,7 @@ function renderScene(){
   // 건너온 다리 잔영(서서히 옅어지며 살짝 가라앉음)
   for(const f of G.fading){
     if(f.len>0&&f.alpha>0){ ctx.save(); ctx.globalAlpha=Math.max(0,f.alpha)*.95;
-      drawStroke(f.root-G.camX,f.y+(1-f.alpha)*36,Math.PI/2,f.len,strokeTone(f.len),G.t|0,f.dryK);
+      drawStroke(f.root-G.camX,f.y+(1-f.alpha)*36,f.ang==null?Math.PI/2:f.ang,f.len,strokeTone(f.len),G.t|0,f.dryK);
       ctx.restore(); }
   }
 
