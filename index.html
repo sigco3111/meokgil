@@ -166,7 +166,7 @@ const BG={clouds:[],crane:null,seed:Math.floor(rng()*1e6),
   this.crane={x:-80,y:120+rng()*120,vx:14+rng()*8,flap:rng()*TAU}; },
  ridgeY(layer,x,camX){ // 멀수록 연하고 낮은 능선
   const p=[0.0009,0.0016,0.0028][layer], base=[250,330,430][layer], amp=[70,95,120][layer];
-  return base - fbm1((x+camX*[.12,.3,.6][layer])*p*55+this.seed*(layer+3),3)*amp; },
+  return base - fbm1((x+camX*[.12,.3,.6][layer])*p*14+this.seed*(layer+3),3)*amp; },
  draw(camX,wind,t){
   // 하늘: 옅은 먹 그라데이션
   const sky=ctx.createLinearGradient(0,0,0,H);
@@ -189,7 +189,7 @@ const BG={clouds:[],crane:null,seed:Math.floor(rng()*1e6),
   // 능선 3겹 (먼 것부터, darkWins 느낌으로 연하게)
   const tones=['rgba(96,100,96,0.16)','rgba(74,78,74,0.26)','rgba(52,55,52,0.42)'];
   for(let L=0;L<3;L++){ ctx.fillStyle=tones[L]; ctx.beginPath(); ctx.moveTo(0,H);
-    for(let x=0;x<=W;x+=9)ctx.lineTo(x,this.ridgeY(L,x,camX));
+    for(let x=0;x<=W;x+=6)ctx.lineTo(x,this.ridgeY(L,x,camX));
     ctx.lineTo(W,H);ctx.closePath();ctx.fill();
     // 안개 띠
     const my=this.ridgeY(L,0,camX)+40;
@@ -390,14 +390,14 @@ const G={
   overT:0, msg:'', msgT:0, msgX:0, msgY:0, msgCol:'#211f1c',
   seenGuide:!!localStorage.getItem('meokgil_seen'),
   bot:new URLSearchParams(location.search).has('bot'),
-  botT:0, paused:false, wobble:0,
+  botT:0, paused:false, wobble:0, preHold:null, botLen:null,
   t:0
 };
 function showMsg(txt,x,y,col){ G.msg=txt;G.msgT=1.1;G.msgX=x;G.msgY=y;G.msgCol=col||'#211f1c'; }
 
 function resetGame(){
   G.peaks=[]; G.score=0; G.combo=0; G.maxCombo=0; G.perfects=0; G.nears=0;
-  G.rush=0; G.rushT=0; particles.length=0; seals.length=0;
+  G.rush=0; G.rushT=0; G.preHold=null; particles.length=0; seals.length=0;
   const w0=86;
   const p0=makePeak(70, w0); G.peaks.push(p0);
   spawnPeak();
@@ -453,13 +453,16 @@ function pressStart(x,y){
   if(G.state==='title'){ G.state='idle'; resetGame(); AU.windAmb(); return; }
   if(G.state==='over'){ if(G.overT>.5){ G.state='idle'; resetGame(); } return; }
   if(hitButton(x,y))return;
+  if(G.state==='walk'){ // 걷는 도중에도 미리 먹을 머금기(연속 플레이)
+    if(!pressing){ pressing=true; G.preHold=0; AU.holdStart(); }
+    return; }
   if(G.state!=='idle')return;
   pressing=true; G.state='grow'; G.stick.len=0; AU.holdStart();
 }
 function pressEnd(){
   pressing=false;
-  if(G.state!=='grow')return;
   AU.holdStop();
+  if(G.state!=='grow')return;
   if(G.stick.len<24){ G.state='idle'; G.stick.len=0; return; } // 너무 짧은 탭은 무시
   AU.whoosh();
   G.state='fall'; G.stick.t=0;
@@ -535,6 +538,8 @@ function update(dt){
         G.walkTo=p.x+p.w-4;
         G.camFrom=G.camX;             // 걷기와 동시에 카메라가 미끄러지도록
         G.state='walk';
+        spawnPeak();                  // 다음 봉우리를 미리 생성(스크롤인, 팝인 방지)
+        newWind();                    // 바람도 미리 갱신: 걷는 동안 다음 획의 바람을 보고 계획할 수 있게
         if(G.stick.land==='perfect'){
           AU.stamp();
           spawnBloom(p.x+p.w/2,peakTop(p,G.t),46);
@@ -560,6 +565,7 @@ function update(dt){
     // 걷기 속도=콤보 템포이므로 스크롤도 자동으로 콤보에 연동됨
     const wk=clamp((G.heroX-rootX())/((G.walkTo-rootX())||1),0,1);
     G.camX=lerp(G.camFrom,G.peaks[1].x-70,wk*wk*(3-2*wk));
+    if(pressing&&G.preHold!=null)G.preHold+=dt;   // 걷기 중 미리 머금은 먹
     if(G.wobble>0){G.wobble=Math.max(0,G.wobble-dt*1.4);
       if(rng()<dt*8)spawnInk(G.heroX,peakTop(G.peaks[1],G.t)+2,1,40,30);}
     if(G.heroX>=G.walkTo){
@@ -573,10 +579,8 @@ function update(dt){
       G.score+=pt;
       showMsg(`+${pt}`,p.x+p.w/2,GROUND_Y-60,'#3a382f');
       AU.layer=Math.min(4,1+Math.floor(G.score/12));
-      // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착해 있음)
+      // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착, 봉우리·바람은 걷기 시작 때 미리 갱신됨)
       G.peaks.shift();
-      spawnPeak();
-      newWind();
       G.camTarget=G.peaks[0].x-70;
       G.state='shift';
     }
@@ -585,7 +589,12 @@ function update(dt){
     const d=G.camTarget-G.camX;
     G.camX+=d*Math.min(1,dt*10);
     if(Math.abs(d)<1.5){ G.camX=G.camTarget; G.state='idle'; G.stick.len=0;G.stick.ang=0;
-      if(G.score>0)localStorage.setItem('meokgil_seen','1'),G.seenGuide=true; }
+      if(G.score>0)localStorage.setItem('meokgil_seen','1'),G.seenGuide=true;
+      // 걷는 동안 머금어둔 먹 이어가기: 아직 누르는 중이면 그 길이에서 성장, 이미 뗐으면 즉시 발사
+      if(G.preHold!=null){
+        const len=Math.min(INK_MAX,G.preHold*GROW_SPEED); G.preHold=null;
+        if(pressing||len>=24){ G.stick.len=len; G.state='grow'; if(!pressing)pressEnd(); }
+      } }
     break; }
   case 'over':{
     G.overT+=dt;
@@ -607,7 +616,29 @@ function botUpdate(dt){
     len+=(rng()-.5)*10;
     G.botHold=len/GROW_SPEED; G.botT=0; pressStart(10,10);
   }
-  if(G.state==='grow'){G.botT+=dt;if(G.botT>=G.botHold)pressEnd();}
+  // 걷는 동안 미리 홀드(연속 플레이): 남은 걷기 시간에 맞춰 누르고, 목표 길이에 뗌.
+  // 바람은 걷기 시작 때 이미 갱신되므로 확정된 바람으로 계산 가능
+  if(G.state==='walk'&&G.peaks[2]){
+    const cur=G.peaks[1], p=G.peaks[2];
+    const need=p.x+p.w/2-(cur.x+cur.w);
+    let len=need; if(G.rush<=0)len=need-G.wind*(9+need*.055);
+    if(!pressing&&G.preHold==null){
+      G.botLen=len+(rng()-.5)*10;
+      const spd=(WALK_BASE+G.maxCombo*14)*(G.rush>0?1.5:1);
+      const timeLeft=(G.walkTo-G.heroX)/spd;
+      if(timeLeft<=G.botLen/GROW_SPEED)pressStart(10,10);
+    }else if(pressing&&G.preHold!=null&&G.preHold*GROW_SPEED>=G.botLen){
+      G.botLen=null; pressEnd();
+    }
+  }
+  // 성장 시작 후에도 누르고 있는 경우: 목표 길이에 뗌
+  if(G.state==='grow'&&G.botLen==null){
+    const p=G.peaks[1];
+    const need=p.x+p.w/2-rootX();
+    let len=need; if(G.rush<=0)len=need-G.wind*(9+need*.055);
+    G.botLen=len+(rng()-.5)*10;
+  }
+  if(G.state==='grow'&&G.botLen!=null&&G.stick.len>=G.botLen){G.botLen=null;pressEnd();}
 }
 
 /* ---------- 렌더 ---------- */
