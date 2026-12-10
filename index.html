@@ -386,7 +386,7 @@ const G={
   camX:0, camTarget:0,
   score:0, best:+(localStorage.getItem('meokgil_best')||0),
   combo:0, maxCombo:0, perfects:0, nears:0,
-  wind:0, rush:0, rushT:0,
+  wind:0, rush:0, rushT:0, fading:[],
   overT:0, msg:'', msgT:0, msgX:0, msgY:0, msgCol:'#211f1c',
   seenGuide:!!localStorage.getItem('meokgil_seen'),
   bot:new URLSearchParams(location.search).has('bot'),
@@ -397,7 +397,7 @@ function showMsg(txt,x,y,col){ G.msg=txt;G.msgT=1.1;G.msgX=x;G.msgY=y;G.msgCol=c
 
 function resetGame(){
   G.peaks=[]; G.score=0; G.combo=0; G.maxCombo=0; G.perfects=0; G.nears=0;
-  G.rush=0; G.rushT=0; G.preHold=null; particles.length=0; seals.length=0;
+  G.rush=0; G.rushT=0; G.preHold=null; G.fading.length=0; particles.length=0; seals.length=0;
   const w0=86;
   const p0=makePeak(70, w0); G.peaks.push(p0);
   spawnPeak();
@@ -506,6 +506,7 @@ function update(dt){
   G.t+=dt;
   if(G.paused)return;
   updateParticles(dt);
+  for(let i=G.fading.length-1;i>=0;i--){const f=G.fading[i];f.alpha-=dt*2.2;if(f.alpha<=0)G.fading.splice(i,1);}
   if(G.msgT>0)G.msgT-=dt;
   if(G.rush>0){ G.rushT-=dt; if(G.rushT<=0){G.rush=0;AU.layer=Math.max(1,AU.layer-1);} }
   AU.bgmTick(dt);
@@ -579,6 +580,9 @@ function update(dt){
       G.score+=pt;
       showMsg(`+${pt}`,p.x+p.w/2,GROUND_Y-60,'#3a382f');
       AU.layer=Math.min(4,1+Math.floor(G.score/12));
+      // 건너온 다리는 먹이 옅어지듯 서서히 사라짐(peaks 전환 시 팝아웃/플리커 방지)
+      G.fading.push({root:rootX(),y:peakTop(G.peaks[0],G.t),len:effLen(G.stick.len),dryK:G.stick.dryK,alpha:1});
+      G.stick.len=0; G.stick.ang=0;
       // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착, 봉우리·바람은 걷기 시작 때 미리 갱신됨)
       G.peaks.shift();
       G.camTarget=G.peaks[0].x-70;
@@ -669,6 +673,13 @@ function render(){
       }
       ctx.restore();
     }
+  }
+
+  // 건너온 다리 잔영(서서히 옅어지며 살짝 가라앉음)
+  for(const f of G.fading){
+    if(f.len>0&&f.alpha>0){ ctx.save(); ctx.globalAlpha=Math.max(0,f.alpha)*.95;
+      drawStroke(f.root-G.camX,f.y+(1-f.alpha)*36,Math.PI/2,f.len,strokeTone(f.len),G.t|0,f.dryK);
+      ctx.restore(); }
   }
 
   // 첫 안내: 유령 획
