@@ -533,6 +533,7 @@ function update(dt){
         spawnInk(tipX,peakTop(p,G.t),G.stick.land==='perfect'?26:12,150,90);
         G.heroY=peakTop(G.peaks[0],G.t);
         G.walkTo=p.x+p.w-4;
+        G.camFrom=G.camX;             // 걷기와 동시에 카메라가 미끄러지도록
         G.state='walk';
         if(G.stick.land==='perfect'){
           AU.stamp();
@@ -555,6 +556,10 @@ function update(dt){
   case 'walk':{
     const spd=(WALK_BASE+G.maxCombo*14)*(G.rush>0?1.5:1);
     G.heroX+=spd*dt; G.walkPh+=dt*13;
+    // 카메라: 걷기 진행률에 맞춰 부드럽게(스무스스텝) 다음 봉우리로 스크롤.
+    // 걷기 속도=콤보 템포이므로 스크롤도 자동으로 콤보에 연동됨
+    const wk=clamp((G.heroX-rootX())/((G.walkTo-rootX())||1),0,1);
+    G.camX=lerp(G.camFrom,G.peaks[1].x-70,wk*wk*(3-2*wk));
     if(G.wobble>0){G.wobble=Math.max(0,G.wobble-dt*1.4);
       if(rng()<dt*8)spawnInk(G.heroX,peakTop(G.peaks[1],G.t)+2,1,40,30);}
     if(G.heroX>=G.walkTo){
@@ -568,7 +573,7 @@ function update(dt){
       G.score+=pt;
       showMsg(`+${pt}`,p.x+p.w/2,GROUND_Y-60,'#3a382f');
       AU.layer=Math.min(4,1+Math.floor(G.score/12));
-      // 다음 봉우리 준비
+      // 다음 봉우리 준비 (카메라는 걷는 동안 이미 도착해 있음)
       G.peaks.shift();
       spawnPeak();
       newWind();
